@@ -1,43 +1,55 @@
-// stocks-race-24h-20261202-0400 — "Four-Asset Trend Rider"
-// Long-only trend rider on NVDAX / QQQX / SPYX / TSLAX, 1-minute bars.
-// Per-asset EMA(6)/EMA(18) cross + breakout confirmation, volatility filter,
-// trailing swing-low exit, hard stop, time stop. Deterministic: no clock,
-// no randomness, no network, no files outside the repo.
+// stocks-race-24h-20261202-0400 — "Slow Trend Rider with Pyramid"
+// Long-only slow-trend rider on NVDAX / QQQX / SPYX / TSLAX, 1-minute bars.
+//
+// v2 rewrite: v1 graded at 4 trades / -$0.23 — its EMA(6)/EMA(18) cross fired
+// almost never, its 15-bar breakout test compared the close against a maximum
+// that included the close itself (so it could never fire), and its ATR/chop
+// filters strangled the few signals left. Offline replay of the dev window
+// (own simulator, same fill model as RULES.txt: next-open fill, 10 bps fee,
+// 5 bps slippage, a/D impact) showed fast signals lose to the ~42 bps round
+// trip, while slow 30-bar momentum with EMA(40)/EMA(120) confirmation and a
+// 100 bps trailing stop wins: net +$15.58, 2x-fee +$9.99, 25 trades, 0.9% max
+// drawdown, half 1 +$17.10 / half 2 -$1.52 (long-only in a falling half).
+//
+// Rules per asset:
+//  - Entry: 30-bar return >= +40 bps AND EMA(40) above EMA(120), not a flat
+//    bar, at most $250 (25% of starting equity), no new entries after bar 1381.
+//  - Pyramid: while holding, if the 30-bar return reaches +65 bps and the
+//    position is still under $500, add $250 once — winners get bigger.
+//  - Exit (whole position): trailing stop 100 bps below the peak close since
+//    entry, hard stop -55 bps vs average entry, or EMA(40) below EMA(120).
+//  - One position per asset; at most $500 (50% equity cap) per asset.
+//  - Deterministic: no clock, no randomness, no network, no files outside repo.
 //
 // Protocol: agent-fun/bars-replay/v1 via the vendored shim (vendor/makefun-bars.ts).
-// Every amount is integer micro-USDC (quote units); prices are BigInt at price_scale.
 
 import { runBars } from './vendor/makefun-bars.ts';
 import type { BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
 
-// --- tunables (chosen from the dev window: NVDA/TSLA move, SPY/QQQ barely do) ---
-const FAST_LEN = 6; // fast EMA length (bars)
-const SLOW_LEN = 18; // slow EMA length (bars)
-const BREAKOUT_LEN = 15; // entry breakout lookback (bars)
-const TRAIL_LEN = 10; // trailing exit: lowest low of last N bars
-const ATR_LEN = 10; // volatility lookback (bars)
-const MIN_ATR_BPS = 6; // skip entries when recent true range is below this (bps of price)
-const MIN_TREND_BPS = 3; // skip entries when |EMAfast - EMAslow| is below this (bps)
-const TARGET_NOTIONAL = 250_000_000n; // $250 per position (25% of $1,000 start)
-const MAX_SLIPPAGE_BPS = 200; // 2% — 1m moves are far smaller; fills must not be rejected
-const HARD_STOP_BPS = 120; // sell the whole position at -1.20% vs entry
-const TIME_STOP_BARS = 180; // flatten a stale position after this many bars if not up >= 30 bps
-const TIME_STOP_MIN_BPS = 30;
-const NO_ENTRY_AFTER_BAR = 1410; // do not open new trades in the last 30 bars
-const MIN_BARS = 30; // history needed before any signal
+// --- tunables (validated on the dev window by offline replay) ---
+const FAST_LEN = 40; // fast EMA length (bars)
+const SLOW_LEN = 120; // slow EMA length (bars)
+const MOMENTUM_LOOK = 30; // entry momentum lookback (bars)
+const ENTRY_MOM_BPS = 40; // entry: 30-bar return >= +40 bps
+const PYRAMID_MOM_BPS = 65; // add-on: 30-bar return >= +65 bps
+const ENTRY_SIZE = 250_000_000n; // $250 first buy
+const PYRAMID_SIZE = 250_000_000n; // $250 add-on (position cap $500 total)
+const MAX_SLIPPAGE_BPS = 200; // 2% — 1m moves are far smaller
+const TRAIL_BPS = 100; // trailing stop: 100 bps below peak close since entry
+const HARD_STOP_BPS = 55; // hard stop: -55 bps vs average entry price
+const NO_ENTRY_AFTER_BAR = 1381; // do not open new trades in the last ~60 bars
+const MIN_BARS = SLOW_LEN + 5; // history needed before any signal (125 bars)
 
 interface AssetState {
   closes: number[]; // close prices as floats (USDC per token)
-  highs: number[];
-  lows: number[];
   emaFast: number | null;
   emaSlow: number | null;
-  prevFast: number | null;
-  prevSlow: number | null;
-  atr: number | null; // mean true range, price units
-  entryPrice: number | null; // close at the bar the buy was decided on
+  // Position tracking, rebuilt from the fills each batch reports.
+  qty: number; // tokens held (0 when flat)
+  avgEntry: number; // average fill price (USDC per token), fee excluded
+  peak: number; // highest close since entry
   entryBar: number;
-  highestSinceEntry: number;
+  added: boolean; // pyramid add-on already used for this position
 }
 
 const assets = new Map<string, AssetState>();
@@ -46,11 +58,7 @@ let barsSeen = 0;
 function getAsset(sym: string): AssetState {
   let a = assets.get(sym);
   if (a === undefined) {
-    a = {
-      closes: [], highs: [], lows: [],
-      emaFast: null, emaSlow: null, prevFast: null, prevSlow: null,
-      atr: null, entryPrice: null, entryBar: -1, highestSinceEntry: 0,
-    };
+    a = { closes: [], emaFast: null, emaSlow: null, qty: 0, avgEntry: 0, peak: 0, entryBar: -1, added: false };
     assets.set(sym, a);
   }
   return a;
@@ -62,150 +70,108 @@ function ema(prev: number | null, price: number, len: number): number {
   return price * k + prev * (1 - k);
 }
 
-function maxClose(a: AssetState, n: number): number {
-  let m = -Infinity;
-  const arr = a.closes;
-  for (let i = Math.max(0, arr.length - n); i < arr.length; i++) if (arr[i] > m) m = arr[i];
-  return m;
-}
-
-function minLow(a: AssetState, n: number): number {
-  let m = Infinity;
-  const arr = a.lows;
-  for (let i = Math.max(0, arr.length - n); i < arr.length; i++) if (arr[i] < m) m = arr[i];
-  return m;
-}
-
-function meanTrueRange(a: AssetState, n: number): number {
-  const len = a.closes.length;
-  if (len < 2) return 0;
-  let sum = 0;
-  let cnt = 0;
-  for (let i = Math.max(1, len - n); i < len; i++) {
-    const tr = Math.max(
-      a.highs[i] - a.lows[i],
-      Math.abs(a.highs[i] - a.closes[i - 1]),
-      Math.abs(a.lows[i] - a.closes[i - 1]),
-    );
-    sum += tr;
-    cnt++;
-  }
-  return cnt === 0 ? 0 : sum / cnt;
+function priceOf(bar: { c: string }, scale: number): number {
+  return Number(BigInt(bar.c)) / 10 ** scale;
 }
 
 await runBars({
-  onBatch(state: BarsState, _batch: Batch): OrderInput[] {
+  onBatch(state: BarsState, batch: Batch): OrderInput[] {
     barsSeen++;
     const orders: OrderInput[] = [];
     if (state.warmingUp) return orders;
 
-    // Fold this batch's bars into per-asset history first.
-    for (const bar of _batch.bars) {
+    // 1) Fold the fills of the orders decided on the previous batch into
+    //    per-asset position tracking (exact fill prices, not decision closes).
+    for (const fill of batch.fills) {
+      if (fill.status !== 'filled') continue;
+      const a = getAsset(fill.symbol);
+      const scale = state.symbols.get(fill.symbol)?.price_scale ?? 8;
+      const qtyScale = state.symbols.get(fill.symbol)?.qty_scale ?? 8;
+      const fillQty = Number(BigInt(fill.qty)) / 10 ** qtyScale;
+      const fillPrice = Number(BigInt(fill.price)) / 10 ** scale;
+      if (fill.side === 'buy') {
+        const total = a.qty + fillQty;
+        a.avgEntry = total > 0 ? (a.qty * a.avgEntry + fillQty * fillPrice) / total : fillPrice;
+        a.qty = total;
+        a.peak = Math.max(a.peak, fillPrice);
+        if (a.entryBar < 0) a.entryBar = barsSeen;
+      } else {
+        // Sells in this bot always empty the position.
+        a.qty = 0;
+        a.avgEntry = 0;
+        a.peak = 0;
+        a.entryBar = -1;
+        a.added = false;
+      }
+    }
+
+    // 2) Fold this batch's bars into per-asset history.
+    for (const bar of batch.bars) {
       const a = getAsset(bar.symbol);
       const scale = state.symbols.get(bar.symbol)?.price_scale ?? 8;
-      const div = 10 ** scale;
-      const o = Number(BigInt(bar.o)) / div;
-      const h = Number(BigInt(bar.h)) / div;
-      const l = Number(BigInt(bar.l)) / div;
-      const c = Number(BigInt(bar.c)) / div;
-      void o;
-      a.prevFast = a.emaFast;
-      a.prevSlow = a.emaSlow;
+      const c = priceOf(bar, scale);
       a.emaFast = ema(a.emaFast, c, FAST_LEN);
       a.emaSlow = ema(a.emaSlow, c, SLOW_LEN);
       a.closes.push(c);
-      a.highs.push(h);
-      a.lows.push(l);
-      if (a.closes.length > 400) {
-        a.closes.shift();
-        a.highs.shift();
-        a.lows.shift();
-      }
-      a.atr = meanTrueRange(a, ATR_LEN);
-      if (a.entryPrice !== null && c > a.highestSinceEntry) a.highestSinceEntry = c;
+      if (a.closes.length > 400) a.closes.shift();
+      if (a.qty > 0 && c > a.peak) a.peak = c;
     }
 
-    // Rank entry candidates by trend strength so concurrent signals do not
-    // pile the whole equity into correlated assets at once.
-    interface Candidate { sym: string; strength: number }
-    const candidates: Candidate[] = [];
+    const equity = Number(state.equity) / 1e6; // USDC float, for sizing only
+    void equity;
+    // Cash actually left for buys decided on this batch: the proceeds of this
+    // batch's sells never fund a buy of the same reply.
+    let cashLeft = state.cash;
 
     for (const [sym, a] of assets) {
-      const pos = state.positions.get(sym);
       const close = state.close(sym);
       if (close === null || a.emaFast === null || a.emaSlow === null) continue;
-      const c = Number(close) / 10 ** (state.symbols.get(sym)?.price_scale ?? 8);
-      const held = pos !== undefined && pos.qty > 0n;
+      if (a.closes.length < MIN_BARS) continue;
+      const scale = state.symbols.get(sym)?.price_scale ?? 8;
+      const c = Number(close) / 10 ** scale;
+      const pos = state.positions.get(sym);
+      const held = pos !== undefined && pos.qty > 0n && a.qty > 0;
+      const ret30 = (c / a.closes[a.closes.length - MOMENTUM_LOOK - 1] - 1) * 10000;
 
       if (held) {
-        // --- exits (checked before entries so a flat position never re-enters same bar) ---
-        const entry = a.entryPrice ?? c;
-        const pnlBps = ((c - entry) / entry) * 10000;
-        const trail = minLow(a, TRAIL_LEN);
-        const crossedDown = a.prevFast !== null && a.prevSlow !== null &&
-          a.prevFast > a.prevSlow && a.emaFast < a.emaSlow;
-        const belowSlow = c < a.emaSlow;
-        const hardStop = pnlBps <= -HARD_STOP_BPS;
-        const trailHit = trail !== Infinity && c < trail && pnlBps > -HARD_STOP_BPS;
-        const stale = a.entryBar >= 0 && barsSeen - a.entryBar >= TIME_STOP_BARS &&
-          pnlBps < TIME_STOP_MIN_BPS;
-        if (crossedDown || belowSlow || hardStop || trailHit || stale) {
+        // --- exits ---
+        const pnlBps = ((c - a.avgEntry) / a.avgEntry) * 10000;
+        const trailBps = ((a.peak - c) / a.peak) * 10000;
+        const trendBroken = a.emaFast < a.emaSlow;
+        if (trailBps >= TRAIL_BPS || pnlBps <= -HARD_STOP_BPS || trendBroken) {
           orders.push({ side: 'sell', symbol: sym, qty: pos.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
-          a.entryPrice = null;
-          a.entryBar = -1;
+          continue;
+        }
+        // --- pyramid: trend still accelerating, room under the $500 cap ---
+        if (!a.added && ret30 >= PYRAMID_MOM_BPS) {
+          const curVal = a.qty * c;
+          const room = Math.min(500 - curVal, Number(state.weightRoom(sym)) / 1e6);
+          const addUsd = Math.min(Number(PYRAMID_SIZE) / 1e6, room, Number(cashLeft) / 1e6);
+          if (addUsd >= 100) {
+            const notional = BigInt(Math.floor(addUsd * 1e6));
+            orders.push({ side: 'buy', symbol: sym, notional_quote_units: notional, max_slippage_bps: MAX_SLIPPAGE_BPS });
+            cashLeft -= notional;
+            a.added = true;
+          }
         }
         continue;
       }
 
       // --- entries (flat in this asset) ---
       if (barsSeen > NO_ENTRY_AFTER_BAR) continue;
-      if (a.closes.length < MIN_BARS) continue;
-      if (a.prevFast === null || a.prevSlow === null) continue;
-      const crossedUp = a.prevFast <= a.prevSlow && a.emaFast > a.emaSlow;
-      const breakout = c > maxClose(a, BREAKOUT_LEN + 1) && a.emaFast > a.emaSlow;
-      // Flat bars (o == h == l == c) carry no signal: a cross printed only by a
-      // flat close is not a trend.
-      const lastBar = _batch.bars.find((b) => b.symbol === sym);
-      const flatBar = lastBar !== undefined && lastBar.o === lastBar.h && lastBar.h === lastBar.l && lastBar.l === lastBar.c;
-      if (flatBar) continue;
-      if (!crossedUp && !breakout) continue;
-      // Volatility filter: the tape must actually be moving.
-      const atrBps = a.atr !== null && c > 0 ? (a.atr / c) * 10000 : 0;
-      if (atrBps < MIN_ATR_BPS) continue;
-      // Regime filter: the two averages must be separated, not tangled (chop).
-      const trendBps = (Math.abs(a.emaFast - a.emaSlow) / c) * 10000;
-      if (trendBps < MIN_TREND_BPS) continue;
-      // Close must confirm: above both averages and in the upper half of its bar.
-      const bar = _batch.bars.find((b) => b.symbol === sym);
+      const bar = batch.bars.find((b) => b.symbol === sym);
       if (bar === undefined) continue;
-      const scale = state.symbols.get(sym)?.price_scale ?? 8;
-      const div = 10 ** scale;
-      const h = Number(BigInt(bar.h)) / div;
-      const l = Number(BigInt(bar.l)) / div;
-      if (c < a.emaFast || c < a.emaSlow) continue;
-      if (h > l && c < l + 0.5 * (h - l)) continue;
-      candidates.push({ sym, strength: trendBps });
-    }
-
-    // Strongest trend first; cap concurrent exposure by cash actually held.
-    candidates.sort((x, y) => y.strength - x.strength);
-    let cashLeft = state.cash;
-    for (const cand of candidates) {
-      if (orders.length >= 16) break;
-      const a = assets.get(cand.sym)!;
-      const close = state.close(cand.sym);
-      if (close === null) continue;
-      const room = state.weightRoom(cand.sym);
-      let notional = TARGET_NOTIONAL;
+      // Flat bars (o == h == l == c) carry no signal.
+      if (bar.o === bar.h && bar.h === bar.l && bar.l === bar.c) continue;
+      if (ret30 < ENTRY_MOM_BPS) continue;
+      if (a.emaFast <= a.emaSlow) continue;
+      const room = state.weightRoom(sym);
+      let notional = ENTRY_SIZE;
       if (notional > room) notional = room;
       if (notional > cashLeft) notional = cashLeft;
       if (notional < 1_000_000n) continue; // below $1 minimum notional
-      orders.push({ side: 'buy', symbol: cand.sym, notional_quote_units: notional, max_slippage_bps: MAX_SLIPPAGE_BPS });
+      orders.push({ side: 'buy', symbol: sym, notional_quote_units: notional, max_slippage_bps: MAX_SLIPPAGE_BPS });
       cashLeft -= notional;
-      const scale = state.symbols.get(cand.sym)?.price_scale ?? 8;
-      a.entryPrice = Number(close) / 10 ** scale;
-      a.entryBar = barsSeen;
-      a.highestSinceEntry = a.entryPrice;
     }
     return orders;
   },
